@@ -4,9 +4,10 @@ A distributed rate limiter exposed as an HTTP API. Token bucket and sliding
 window counter algorithms, atomic under concurrent multi-instance access via
 Redis + Lua.
 
-**Status:** basic HTTP server + health check + local Redis. Token bucket and
-sliding window counter algorithms are both implemented and unit tested
-(single-node, in-memory). Neither is wired to the `/check` HTTP endpoint yet, and neither talks to Redis yet — that's still in-memory state per process.
+**Status:** `/check` is live, backed by both algorithms (single-node,
+in-memory — no Redis yet). Send a `client_key` and an
+`algorithm` (`"token_bucket"` or `"sliding_window"`) and get back
+`allowed` / `remaining` / `reset_at`, with a 429 on rejection.
 
 ## Project layout
 
@@ -78,7 +79,28 @@ lives there.
    {"status":"ok"}
    ```
 
-4. **Run tests:**
+4. **Hit `/check`:**
+
+   ```bash
+   curl -s -X POST http://localhost:8080/check \
+     -d '{"client_key":"alice","algorithm":"token_bucket"}'
+   ```
+
+   Expected (first 5 requests for a fresh key, default limit is 5 per 10s —
+   see `docs/design-doc.md` section 5):
+   ```json
+   {"allowed":true,"remaining":4,"reset_at":"2026-09-13T18:00:07Z"}
+   ```
+
+   The 6th request within the window gets a `429` with `"allowed":false`.
+   Swap `"algorithm"` to `"sliding_window"` to hit the other limiter — same
+   client key, independent counters per algorithm.
+
+   `algorithm` must be `"token_bucket"` or `"sliding_window"`; missing
+   `client_key`, an unrecognized `algorithm`, or invalid JSON all return
+   `400` with `{"error": "..."}`.
+
+5. **Run tests:**
 
    ```bash
    go test ./...
@@ -92,7 +114,7 @@ lives there.
    go test ./slidingwindow/... -race
    ```
 
-5. **Try the algorithms without the HTTP layer:**
+6. **Try the algorithms without the HTTP layer:**
 
    ```bash
    go run ./cmd/demo
@@ -136,6 +158,19 @@ lives there.
   request timestamp) would be exact but O(n) memory per client; not worth it
   for this project's scale, and worth being able to explain the trade-off in
   an interview.
+- **`/check` dispatches by an `algorithm` field, not separate routes per
+  algorithm.** One endpoint, one request/response shape; the algorithm name
+  just picks which manager handles it. Keeps the API contract in
+  `docs/design-doc.md` accurate and avoids `/check/token-bucket` vs
+  `/check/sliding-window` route duplication for what's really one decision
+  (allow/deny) with two possible strategies behind it.
+- **`Allow()` and the `Remaining`/`ResetAt` reads it's used for are three
+  separate locked calls, not one atomic read-after-write.** Harmless today
+  since the allow/deny decision itself is still correct per-instance; a
+  concurrent request for the same key could see slightly stale `remaining`
+  in the response. This gets folded into a single atomic Lua script later on
+  alongside the actual distributed-correctness work, so it's not
+  worth a bespoke fix now.
 - **Both algorithms are single-node/in-memory for now, on purpose.** The
   project plan deliberately defers Redis and distributed correctness for later updates, the goal now is getting the algorithm logic itself right
   (refill timing, window rollover, exact-limit edge cases) before layering

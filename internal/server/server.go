@@ -2,21 +2,51 @@
 //
 // Kept deliberately small: stdlib net/http only, no framework. The
 // project plan mentions chi as an option, but pulling in a router dependency
-// isn't worth it yet for two routes. If the route count grows later
+// isn't worth it yet for a handful of routes. If the route count grows later
 // (per-algorithm sub-routes, auth middleware, etc.) swapping in chi is a
 // contained change -- it won't touch the handlers themselves.
 package server
 
 import (
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"time"
+
+	"ratelimiter/slidingwindow"
+	"ratelimiter/tokenbucket"
 )
 
-// New builds an *http.Server with all routes registered, ready to ListenAndServe.
-func New() *http.Server {
+// algorithm identifies which limiter backs a /check request. Using a typed
+// string (rather than comparing raw strings all over the handler) keeps the
+// set of valid values in one place and makes the switch in handleCheck
+// exhaustive-by-inspection.
+type algorithm string
+
+const (
+	algoTokenBucket   algorithm = "token_bucket"
+	algoSlidingWindow algorithm = "sliding_window"
+)
+
+// Server holds the dependencies the HTTP handlers need. Both limiter
+// algorithms are wired in side by side -- per the design doc, the
+// `algorithm` field on the request picks which one a given check uses, so
+// both managers need to be live at once, not just one or the other.
+type Server struct {
+	tokenBuckets   *tokenbucket.Manager
+	slidingWindows *slidingwindow.Manager
+}
+
+// New builds an *http.Server with all routes registered, ready to
+// ListenAndServe. tb and sw must be non-nil; the /check handler dispatches
+// to whichever one the request's "algorithm" field names.
+func New(tb *tokenbucket.Manager, sw *slidingwindow.Manager) *http.Server {
+	s := &Server{tokenBuckets: tb, slidingWindows: sw}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
+	mux.HandleFunc("POST /check", s.handleCheck)
 
 	return &http.Server{
 		Handler:      mux,
@@ -37,4 +67,103 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(healthResponse{Status: "ok"})
+}
+
+// checkRequest mirrors the request shape in docs/design-doc.md section 3.
+type checkRequest struct {
+	ClientKey string    `json:"client_key"`
+	Algorithm algorithm `json:"algorithm"`
+}
+
+// checkResponse mirrors the 200/429 response shape in docs/design-doc.md
+// section 3. Same struct serves both status codes -- only the values (and
+// the HTTP status itself) differ, the shape doesn't.
+type checkResponse struct {
+	Allowed   bool      `json:"allowed"`
+	Remaining int       `json:"remaining"`
+	ResetAt   time.Time `json:"reset_at"`
+}
+
+// errorResponse is used for the 400s below (bad JSON, missing client_key,
+// unknown algorithm). Deliberately a different shape than checkResponse --
+// an error isn't a rate-limit decision, so it shouldn't look like one.
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+var errUnknownAlgorithm = errors.New("unknown algorithm")
+
+// handleCheck is the core of the service: given a client key and an
+// algorithm choice, decide allow/deny and report back the standard
+// allowed/remaining/reset_at metadata.
+//
+// Both limiter algorithms are still single-node/in-memory at this point
+// so right now this handler is only correct within a single running instance.
+func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
+	var req checkRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+
+	if req.ClientKey == "" {
+		writeError(w, http.StatusBadRequest, "client_key is required")
+		return
+	}
+
+	allowed, remaining, resetAt, err := s.evaluate(req.Algorithm, req.ClientKey)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, `algorithm must be "token_bucket" or "sliding_window"`)
+		return
+	}
+
+	status := http.StatusOK
+	if !allowed {
+		status = http.StatusTooManyRequests
+	}
+
+	writeJSON(w, status, checkResponse{
+		Allowed:   allowed,
+		Remaining: remaining,
+		ResetAt:   resetAt,
+	})
+}
+
+// evaluate dispatches to the manager named by algo and runs a single
+// Allow() check, then reads back Remaining/ResetAt for the response.
+//
+// Note: Allow() and the Remaining/ResetAt reads below are three separate
+// locked calls into the bucket/counter, not one atomic operation. Since
+// everything is single-node/in-memory right now, a concurrent request for
+// the same key could interleave between them and make "remaining" slightly
+// stale by the time it's serialized. That's fine for now -- it doesn't
+// affect the allow/deny decision itself, which is what actually enforces
+// the limit -- and it goes away later on when the whole check-and-report
+// becomes one atomic Lua script in Redis.
+func (s *Server) evaluate(algo algorithm, clientKey string) (allowed bool, remaining int, resetAt time.Time, err error) {
+	switch algo {
+	case algoTokenBucket:
+		b := s.tokenBuckets.Get(clientKey)
+		allowed = b.Allow()
+		remaining = int(math.Floor(b.Remaining()))
+		resetAt = b.ResetAt()
+	case algoSlidingWindow:
+		c := s.slidingWindows.Get(clientKey)
+		allowed = c.Allow()
+		remaining = c.Remaining()
+		resetAt = c.ResetAt()
+	default:
+		err = errUnknownAlgorithm
+	}
+	return allowed, remaining, resetAt, err
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(body)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, errorResponse{Error: msg})
 }
