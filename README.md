@@ -4,10 +4,19 @@ A distributed rate limiter exposed as an HTTP API. Token bucket and sliding
 window counter algorithms, atomic under concurrent multi-instance access via
 Redis + Lua.
 
-**Status:** `/check` is live, backed by both algorithms (single-node,
-in-memory — no Redis yet). Send a `client_key` and an
-`algorithm` (`"token_bucket"` or `"sliding_window"`) and get back
-`allowed` / `remaining` / `reset_at`, with a 429 on rejection.
+**Status:** `/check` is live, backed by both algorithms, now Redis-backed
+so state is shared across app instances instead of living in one process's
+memory. Send a `client_key` and an `algorithm` (`"token_bucket"` or
+`"sliding_window"`) and get back `allowed` / `remaining` / `reset_at`, with
+a 429 on rejection.
+
+**Not distributed-safe yet.** The Redis backend is the
+naive GET/SET version: read state, do the refill/window math in Go, write
+state back — three separate round trips, not one atomic operation. Two
+concurrent requests for the same key can interleave between them and
+over-allow. Later code will reproduces that race on purpose; then we fix it with
+Lua scripts that make the whole check-and-update atomic inside Redis. Until
+then, correctness only holds for non-concurrent traffic per key.
 
 ## Project layout
 
@@ -23,12 +32,18 @@ ratelimiter/
 │       ├── server.go          # routes + handlers
 │       └── server_test.go
 ├── tokenbucket/
-│   ├── token_bucket.go        # single-key token bucket
-│   ├── manager.go             # per-client-key bucket lookup
+│   ├── token_bucket.go        # single-key token bucket (in-memory)
+│   ├── manager.go             # per-client-key bucket lookup (in-memory)
+│   ├── limiter.go             # Limiter/BucketManager interfaces
+│   ├── redis_bucket.go        # Redis-backed bucket (naive GET/SET)
+│   ├── redis_manager.go       # Redis-backed manager
 │   └── token_bucket_test.go
 ├── slidingwindow/
-│   ├── counter.go             # single-key sliding window counter
-│   ├── manager.go             # per-client-key counter lookup
+│   ├── counter.go             # single-key sliding window counter (in-memory)
+│   ├── manager.go             # per-client-key counter lookup (in-memory)
+│   ├── limiter.go             # Limiter/CounterManager interfaces
+│   ├── redis_counter.go       # Redis-backed counter (naive GET/SET)
+│   ├── redis_manager.go       # Redis-backed manager
 │   └── counter_test.go
 ├── docker-compose.yml          # local Redis
 ├── go.mod
@@ -46,8 +61,7 @@ lives there.
 
 ## Getting started
 
-1. **Start Redis** (not used by the app yet, but good to have running and
-   verified):
+1. **Start Redis** (required now — the server won't start without it):
 
    ```bash
    docker compose up -d
@@ -62,8 +76,15 @@ lives there.
 
    You should see:
    ```
+   connected to redis at localhost:6379
    ratelimiter server listening on :8080
    ```
+
+   If Redis isn't reachable, the server logs the error and exits rather
+   than silently falling back to in-memory state — a distributed rate
+   limiter that quietly stops being distributed is worse than one that
+   fails loudly. (Fail-open vs fail-closed for an already-running server
+   that *loses* its Redis connection mid-flight is a separate decision.)
 
 3. **Hit the health check:**
 
@@ -129,6 +150,7 @@ lives there.
 | Env var | Default | Purpose |
 |---|---|---|
 | `PORT` | `8080` | Port the HTTP server listens on |
+| `REDIS_ADDR` | `localhost:6379` | `host:port` of the Redis instance backing both limiters |
 
 ## Design decisions so far
 
@@ -171,10 +193,38 @@ lives there.
   in the response. This gets folded into a single atomic Lua script later on
   alongside the actual distributed-correctness work, so it's not
   worth a bespoke fix now.
-- **Both algorithms are single-node/in-memory for now, on purpose.** The
-  project plan deliberately defers Redis and distributed correctness for later updates, the goal now is getting the algorithm logic itself right
-  (refill timing, window rollover, exact-limit edge cases) before layering
-  atomicity-across-instances on top.
+- **Both algorithms were single-node/in-memory till now, on purpose.**
+  The project plan deliberately deferred Redis and distributed correctness;
+  the goal was getting the algorithm logic itself right (refill timing,
+  window rollover, exact-limit edge cases) before layering
+  atomicity-across-instances on top. The in-memory `Bucket`/`Counter` types
+  and their tests stay in the repo -- they're still what the Lua scripts need to replicate the math of, and they're a much faster
+  feedback loop for testing that math than round-tripping through Redis.
+- **Current code: swapped Manager/Counter for Redis behind an interface, not a
+  rewrite.** `tokenbucket.Limiter` / `BucketManager` (and the
+  `slidingwindow` equivalents) are the minimal interfaces both the
+  in-memory and Redis types satisfy. `internal/server` was changed to
+  depend on the interfaces instead of the concrete in-memory types --  a
+  two-line diff -- and `main.go` now constructs `RedisManager`s instead of
+  `Manager`s. `server_test.go` didn't need to change at all: it still
+  builds the in-memory managers directly, which is exactly what makes them
+  useful as fast, Redis-free tests of the HTTP layer.
+- **Current code's Redis backend is deliberately non-atomic.** `RedisBucket.Allow`
+  and `RedisCounter.Allow` each do HGETALL, do the math in Go, then HSET --
+  three round trips with no locking between them. Two concurrent requests
+  for the same key can read the same starting state and both think they
+  got the last token/slot. That's intentional: Next attempt is "reproduce this
+  race on purpose", Later we replace the read-modify-write with a single
+  atomic Lua script (`EVALSHA`) so the whole check-and-update happens
+  inside Redis in one step. Shipping the atomic version now would skip the
+  point of that exercise.
+- **Fail closed on a Redis error, for now.** If a `RedisBucket`/
+  `RedisCounter` call can't reach Redis, `Allow()` returns `false` rather
+  than `true`. This is a placeholder, not the real decision -- later test is
+  explicitly "pick fail-open vs fail-closed and document why," which needs
+  its own write-up (what fails alongside Redis, what "closed" costs
+  legitimate traffic, etc.). Fail-closed is the safer default to launch
+  with in the meantime.
 
 See `design-doc.md` for the fuller system design writeup (problem,
 requirements, API contract, algorithm trade-offs).

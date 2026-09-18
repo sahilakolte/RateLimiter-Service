@@ -31,7 +31,10 @@ func (m *Manager) Allow(clientKey string) bool {
 
 // Get returns the counter for a client key (for Remaining/ResetAt lookups),
 // creating one if it doesn't exist yet.
-func (m *Manager) Get(clientKey string) *Counter {
+//
+// Returns the Limiter interface, not *Counter -- see tokenbucket.Manager.Get
+// for why.
+func (m *Manager) Get(clientKey string) Limiter {
 	return m.counterFor(clientKey)
 }
 

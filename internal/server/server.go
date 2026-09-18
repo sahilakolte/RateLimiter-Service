@@ -33,15 +33,21 @@ const (
 // algorithms are wired in side by side -- per the design doc, the
 // `algorithm` field on the request picks which one a given check uses, so
 // both managers need to be live at once, not just one or the other.
+//
+// Typed as the BucketManager/CounterManager interfaces, not the concrete
+// in-memory *tokenbucket.Manager / *slidingwindow.Manager -- as of Day 8,
+// main.go wires in the Redis-backed managers instead, and this handler
+// doesn't need to know or care. server_test.go still passes the in-memory
+// ones directly; both satisfy the interface, so nothing there changes.
 type Server struct {
-	tokenBuckets   *tokenbucket.Manager
-	slidingWindows *slidingwindow.Manager
+	tokenBuckets   tokenbucket.BucketManager
+	slidingWindows slidingwindow.CounterManager
 }
 
 // New builds an *http.Server with all routes registered, ready to
 // ListenAndServe. tb and sw must be non-nil; the /check handler dispatches
 // to whichever one the request's "algorithm" field names.
-func New(tb *tokenbucket.Manager, sw *slidingwindow.Manager) *http.Server {
+func New(tb tokenbucket.BucketManager, sw slidingwindow.CounterManager) *http.Server {
 	s := &Server{tokenBuckets: tb, slidingWindows: sw}
 
 	mux := http.NewServeMux()

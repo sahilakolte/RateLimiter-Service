@@ -1,8 +1,9 @@
 # Local dev infra for RateLimiter-as-a-Service.
 #
-# Day 2 scope: just Redis, so it's up and reachable while you build against
-# it later in Week 2. The app itself still runs on the host with `go run`
-# for now (faster feedback loop) -- it gets containerized on Day 25.
+# As of Day 8, the app actually depends on this: both limiter algorithms
+# are Redis-backed now, so `go run ./cmd/server` needs this running first.
+# The app itself still runs on the host with `go run` for now (faster
+# feedback loop) -- it gets containerized on Day 25.
 #
 # Prometheus + Grafana get added to this file in Week 3 (Day 16).
 

@@ -1,0 +1,181 @@
+package tokenbucket
+
+import (
+	"context"
+	"strconv"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// redisTimeout bounds every round trip to Redis. The /check handler has its
+// own 5s read/write timeout (internal/server); this needs to be comfortably
+// shorter than that so a slow Redis produces a clean error, not a hung
+// request that eventually trips the server's own timeout.
+const redisTimeout = 250 * time.Millisecond
+
+// RedisBucket is the Redis-backed counterpart to Bucket. Same refill model,
+// same math -- the only thing that changes is where the two fields that
+// matter (tokens, lastRefill) live: a Redis hash instead of a struct field,
+// so every app instance reads/writes the same state.
+//
+// Day 8 scope: this is deliberately the *naive* version. Allow() does a
+// plain HGETALL, does the refill/consume math in Go, then HSET the result
+// back -- three round trips' worth of "read, modify, write" with nothing
+// stopping two concurrent requests for the same key from interleaving in
+// between. That race is intentional here: Day 9 is "reproduce it", Day 10
+// is "fix it with a Lua script that does the read-modify-write atomically
+// inside Redis". Shipping the atomic version on Day 8 would skip the whole
+// point of the exercise.
+type RedisBucket struct {
+	client     *redis.Client
+	key        string // Redis key for this client's bucket, e.g. "tb:{alice}"
+	capacity   float64
+	refillRate float64 // tokens added per second
+}
+
+// newRedisBucket returns a handle for clientKey's bucket. It does not talk
+// to Redis yet -- Allow/Remaining/ResetAt do that, lazily, the same way the
+// in-memory Manager lazily creates a fresh Bucket on first use. Here
+// "fresh" just means: no hash exists yet at this key, so the first read
+// treats the bucket as full.
+func newRedisBucket(client *redis.Client, clientKey string, capacity, refillRatePerSecond float64) *RedisBucket {
+	return &RedisBucket{
+		client:     client,
+		key:        "tb:{" + clientKey + "}",
+		capacity:   capacity,
+		refillRate: refillRatePerSecond,
+	}
+}
+
+// bucketState is what's actually stored in Redis: the same two fields
+// Bucket keeps in memory (tokens, lastRefill), nothing more.
+type bucketState struct {
+	tokens     float64
+	lastRefill time.Time
+}
+
+// load reads the current state from Redis, or returns a full bucket if the
+// key doesn't exist yet (first request ever seen for this client).
+func (b *RedisBucket) load(ctx context.Context) (bucketState, error) {
+	res, err := b.client.HGetAll(ctx, b.key).Result()
+	if err != nil {
+		return bucketState{}, err
+	}
+	if len(res) == 0 {
+		return bucketState{tokens: b.capacity, lastRefill: time.Now()}, nil
+	}
+
+	tokens, err := strconv.ParseFloat(res["tokens"], 64)
+	if err != nil {
+		return bucketState{}, err
+	}
+	lastRefillUnixNano, err := strconv.ParseInt(res["last_refill"], 10, 64)
+	if err != nil {
+		return bucketState{}, err
+	}
+	return bucketState{tokens: tokens, lastRefill: time.Unix(0, lastRefillUnixNano)}, nil
+}
+
+// save writes state back to Redis. keyTTL keeps Redis from accumulating
+// hashes forever for clients who never come back -- a bucket that's been
+// idle for two full refill cycles is indistinguishable from a fresh one
+// anyway, so there's nothing worth keeping past that.
+func (b *RedisBucket) save(ctx context.Context, s bucketState) error {
+	pipe := b.client.TxPipeline()
+	pipe.HSet(ctx, b.key, map[string]any{
+		"tokens":      s.tokens,
+		"last_refill": s.lastRefill.UnixNano(),
+	})
+	pipe.Expire(ctx, b.key, b.idleTTL())
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// idleTTL is how long a fully-refilled bucket sits untouched before Redis
+// can reclaim it: the time to go from empty to full, plus a cushion.
+func (b *RedisBucket) idleTTL() time.Duration {
+	if b.refillRate <= 0 {
+		return time.Hour // guard against div-by-zero; refillRate should always be >0
+	}
+	secondsToFill := b.capacity / b.refillRate
+	return time.Duration(secondsToFill*float64(time.Second)) + time.Minute
+}
+
+// refill applies elapsed-time refill to s, capped at capacity. Mirrors
+// Bucket.refillLocked exactly, just without the mutex -- there's no local
+// state to protect here, only the Redis round trip around it, which is
+// exactly the part that isn't safe yet (see the type comment).
+func (b *RedisBucket) refill(s bucketState, now time.Time) bucketState {
+	elapsed := now.Sub(s.lastRefill).Seconds()
+	if elapsed <= 0 {
+		return s
+	}
+	s.tokens += elapsed * b.refillRate
+	if s.tokens > b.capacity {
+		s.tokens = b.capacity
+	}
+	s.lastRefill = now
+	return s
+}
+
+// Allow attempts to consume 1 token: HGETALL, refill, decide, HSET.
+// See the type comment -- this is the naive, non-atomic version.
+func (b *RedisBucket) Allow() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	defer cancel()
+
+	s, err := b.load(ctx)
+	if err != nil {
+		// Day 8 has no fail-open/fail-closed policy yet (that's Day 18).
+		// Fail closed for now: a Redis hiccup should not silently grant
+		// unlimited requests.
+		return false
+	}
+
+	s = b.refill(s, time.Now())
+	if s.tokens < 1 {
+		_ = b.save(ctx, s) // persist the refill even on rejection
+		return false
+	}
+	s.tokens--
+	if err := b.save(ctx, s); err != nil {
+		return false
+	}
+	return true
+}
+
+// Remaining reports the current token count after applying owed refill,
+// without consuming a token. Same caveat as Bucket.Remaining: a concurrent
+// Allow() elsewhere can make this stale by the time it's read -- more so
+// here, since "elsewhere" can now be a different process entirely.
+func (b *RedisBucket) Remaining() float64 {
+	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	defer cancel()
+
+	s, err := b.load(ctx)
+	if err != nil {
+		return 0
+	}
+	s = b.refill(s, time.Now())
+	return s.tokens
+}
+
+// ResetAt returns the estimated time at which at least 1 token will next
+// be available. Same formula as Bucket.ResetAt.
+func (b *RedisBucket) ResetAt() time.Time {
+	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	defer cancel()
+
+	s, err := b.load(ctx)
+	if err != nil {
+		return time.Now()
+	}
+	s = b.refill(s, time.Now())
+	if s.tokens >= 1 {
+		return time.Now()
+	}
+	deficit := 1 - s.tokens
+	secondsUntilToken := deficit / b.refillRate
+	return time.Now().Add(time.Duration(secondsUntilToken * float64(time.Second)))
+}

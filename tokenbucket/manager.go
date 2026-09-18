@@ -28,7 +28,11 @@ func (m *Manager) Allow(clientKey string) bool {
 
 // Get returns the bucket for a client key (for Remaining/ResetAt lookups),
 // creating one if it doesn't exist yet.
-func (m *Manager) Get(clientKey string) *Bucket {
+//
+// Returns the Limiter interface, not *Bucket -- callers (server.go) should
+// depend on the interface so RedisManager.Get can stand in for this without
+// server.go knowing or caring which backend it's talking to.
+func (m *Manager) Get(clientKey string) Limiter {
 	return m.bucketFor(clientKey)
 }
 
