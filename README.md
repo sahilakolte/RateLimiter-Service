@@ -10,13 +10,12 @@ memory. Send a `client_key` and an `algorithm` (`"token_bucket"` or
 `"sliding_window"`) and get back `allowed` / `remaining` / `reset_at`, with
 a 429 on rejection.
 
-**Not distributed-safe yet.** The Redis backend is the
-naive GET/SET version: read state, do the refill/window math in Go, write
-state back — three separate round trips, not one atomic operation. Two
-concurrent requests for the same key can interleave between them and
-over-allow. Later code will reproduces that race on purpose; then we fix it with
-Lua scripts that make the whole check-and-update atomic inside Redis. Until
-then, correctness only holds for non-concurrent traffic per key.
+**Both algorithms are now distributed-safe.** `tokenbucket.RedisBucket.Allow`
+and `slidingwindow.RedisCounter.Allow` each run an atomic Lua script
+(`tokenbucket/lua/allow.lua`, `slidingwindow/lua/allow.lua`) instead of the
+old HGETALL-then-HSET round trip, so concurrent requests for the same
+client key can no longer interleave and over-allow. See "Distributed
+correctness" below.
 
 ## Project layout
 
@@ -35,15 +34,21 @@ ratelimiter/
 │   ├── token_bucket.go        # single-key token bucket (in-memory)
 │   ├── manager.go             # per-client-key bucket lookup (in-memory)
 │   ├── limiter.go             # Limiter/BucketManager interfaces
-│   ├── redis_bucket.go        # Redis-backed bucket (naive GET/SET)
+│   ├── redis_bucket.go        # Redis-backed bucket (atomic Allow via Lua)
 │   ├── redis_manager.go       # Redis-backed manager
+│   ├── lua.go                 # embeds + wraps lua/allow.lua
+│   ├── lua/allow.lua          # atomic check-and-decrement script
+│   ├── redis_bucket_race_test.go  # race repro -- proves the fix
 │   └── token_bucket_test.go
 ├── slidingwindow/
 │   ├── counter.go             # single-key sliding window counter (in-memory)
 │   ├── manager.go             # per-client-key counter lookup (in-memory)
 │   ├── limiter.go             # Limiter/CounterManager interfaces
-│   ├── redis_counter.go       # Redis-backed counter (naive GET/SET)
+│   ├── redis_counter.go       # Redis-backed counter (atomic Allow via Lua)
 │   ├── redis_manager.go       # Redis-backed manager
+│   ├── lua.go                 # embeds + wraps lua/allow.lua
+│   ├── lua/allow.lua          # atomic check-and-increment script
+│   ├── redis_counter_race_test.go  # race repro -- proves the fix
 │   └── counter_test.go
 ├── docker-compose.yml          # local Redis
 ├── go.mod
@@ -145,6 +150,45 @@ lives there.
    `tokenbucket` package — handy for building intuition before the
    `/check` endpoint exists.
 
+## Distributed correctness
+
+**The race.** Both `RedisBucket.Allow` and `RedisCounter.Allow`
+originally did `HGETALL` -> refill/window math in Go -> `HSET`, three
+separate Redis round trips. Nothing stopped two concurrent requests for
+the *same* client key from both reading the same starting state, both
+deciding "there's room left", and both consuming it -- an over-allow.
+`redis_bucket_race_test.go` and `redis_counter_race_test.go` reproduce
+this deterministically: 300 goroutines hit one fresh key (capacity 100,
+no refill / a window far longer than the trial takes) released at once
+via a closed channel to maximize interleaving. Against the naive versions
+this reliably let through more than 100.
+
+**The fix.** `Allow` now runs
+`tokenbucket/lua/allow.lua` / `slidingwindow/lua/allow.lua` via `EVALSHA`
+(go-redis's `redis.Script` handles the SHA-caching / fall-back-to-`EVAL`
+dance). Each script does the exact same math the naive version did, but as
+Lua running *inside* Redis -- Redis is single-threaded per script
+execution, so the whole read-refill/advance-decide-write sequence is one
+atomic step. No other client can observe or mutate the key mid-script.
+Same race tests, same assertions, both now pass unmodified -- that's the
+proof, and `go run ./cmd/racecheck -algo <token_bucket|sliding_window>
+-trials 5` confirms it experimentally outside the test suite too.
+
+**Why the fix lives in Lua and not, say, a `WATCH`/`MULTI`/`EXEC`
+transaction:** optimistic locking (`WATCH`) would need a retry loop on
+every contended key, which gets worse the more concurrent traffic there
+is for that key -- exactly backwards for a rate limiter, whose whole job
+is to sit in the hot path of contended keys. A Lua script has no retries:
+it either runs atomically to completion or doesn't run at all.
+
+**What's still open:** `Remaining()` and `ResetAt()`, on both limiters,
+still do the old non-atomic `HGETALL` + Go-side refill/advance (no write).
+They can return momentarily stale numbers if another request updates the
+key between the read and when the response is built, but they don't
+affect the allow/deny decision itself -- only the reported
+`remaining`/`reset_at` metadata -- so this is a smaller, tolerated gap
+that stayed intentionally out of scope for both Lua-script days.
+
 ## Configuration
 
 | Env var | Default | Purpose |
@@ -209,15 +253,34 @@ lives there.
   `Manager`s. `server_test.go` didn't need to change at all: it still
   builds the in-memory managers directly, which is exactly what makes them
   useful as fast, Redis-free tests of the HTTP layer.
-- **Current code's Redis backend is deliberately non-atomic.** `RedisBucket.Allow`
-  and `RedisCounter.Allow` each do HGETALL, do the math in Go, then HSET --
-  three round trips with no locking between them. Two concurrent requests
-  for the same key can read the same starting state and both think they
-  got the last token/slot. That's intentional: Next attempt is "reproduce this
-  race on purpose", Later we replace the read-modify-write with a single
-  atomic Lua script (`EVALSHA`) so the whole check-and-update happens
-  inside Redis in one step. Shipping the atomic version now would skip the
-  point of that exercise.
+- **`RedisCounter.Allow` (sliding window) is now atomic via a Lua script
+  too, same pattern as `RedisBucket`.** See "Distributed correctness"
+  above. One extra wrinkle worth knowing for interviews: the script passes
+  timestamps as unix nanoseconds, and Lua 5.1's only number type is an
+  IEEE-754 double, which can't represent integers above 2^53 exactly --
+  unix-nanosecond values (~1.7e18) are well past that, so `now`/
+  `curr_start` round-trip through the script with on the order of ~100ns
+  of error. Irrelevant next to windows measured in seconds; called out in
+  `slidingwindow/lua/allow.lua`'s comments rather than silently ignored.
+- **`RedisBucket.Allow` (token bucket) is atomic via a Lua script, not
+  `WATCH`/`MULTI`/`EXEC`.** See "Distributed correctness" above for the
+  full writeup: a Lua script (`EVALSHA`) runs the whole
+  read-refill-decide-write sequence as one step inside Redis, with no
+  retry loop and no window for another client to interleave. `WATCH`-based
+  optimistic locking was the other realistic option; rejected because its
+  retry-on-conflict behavior degrades exactly under the condition a rate
+  limiter is built to expect -- high contention on one key.
+- **`go:embed` for both Lua scripts, not string literals in Go.** Keeping
+  `allow.lua` as its own file in each package (`tokenbucket/lua/`,
+  `slidingwindow/lua/`) means it can be read, diffed, and reasoned about
+  as Lua -- syntax highlighting, no Go string-escaping noise -- while
+  `//go:embed` still compiles it into the binary, so there's no runtime
+  file-path dependency to break once this gets containerized.
+- **The naive `save()` helpers were deleted, not left dead, once `Allow`
+  stopped calling them.** Both `RedisBucket` and `RedisCounter` still keep
+  `load()` (and `refill()`/`advance()`/`weightedCount()`) around for
+  `Remaining()`/`ResetAt()`, which still do a read-only, non-atomic
+  round trip -- see "What's still open" above.
 - **Fail closed on a Redis error, for now.** If a `RedisBucket`/
   `RedisCounter` call can't reach Redis, `Allow()` returns `false` rather
   than `true`. This is a placeholder, not the real decision -- later test is
