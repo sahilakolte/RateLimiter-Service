@@ -19,14 +19,18 @@ const redisTimeout = 250 * time.Millisecond
 // matter (tokens, lastRefill) live: a Redis hash instead of a struct field,
 // so every app instance reads/writes the same state.
 //
-// Day 8 scope: this is deliberately the *naive* version. Allow() does a
-// plain HGETALL, does the refill/consume math in Go, then HSET the result
-// back -- three round trips' worth of "read, modify, write" with nothing
-// stopping two concurrent requests for the same key from interleaving in
-// between. That race is intentional here: Day 9 is "reproduce it", Day 10
-// is "fix it with a Lua script that does the read-modify-write atomically
-// inside Redis". Shipping the atomic version on Day 8 would skip the whole
-// point of the exercise.
+// Earlier code shipped this as the *naive* version: Allow() did a plain HGETALL,
+// did the refill/consume math in Go, then HSET the result back -- three
+// round trips' worth of "read, modify, write" with nothing stopping two
+// concurrent requests for the same key from interleaving in between. Before, we
+// reproduced that race with TestRedisBucket_ConcurrentAllow_RaceCondition.
+//
+// Current code: Allow() now runs allow.lua (see lua.go) instead -- the entire
+// read-modify-write happens as one atomic step inside Redis via EVALSHA,
+// so no other client can interleave between the read and the write. The
+// Previous race test passes unmodified against this version. load/save/refill
+// below are kept for Remaining() and ResetAt(), which only read state and
+// don't need the same atomicity guarantee Allow() does.
 type RedisBucket struct {
 	client     *redis.Client
 	key        string // Redis key for this client's bucket, e.g. "tb:{alice}"
@@ -119,30 +123,38 @@ func (b *RedisBucket) refill(s bucketState, now time.Time) bucketState {
 	return s
 }
 
-// Allow attempts to consume 1 token: HGETALL, refill, decide, HSET.
-// See the type comment -- this is the naive, non-atomic version.
+// Allow attempts to consume 1 token via allow.lua: HMGET, refill, decide,
+// HSET and EXPIRE, all inside a single EVALSHA round trip. See the type
+// comment -- this replaces HGETALL-then-HSET version that had a
+// window for two concurrent callers to interleave.
 func (b *RedisBucket) Allow() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
 	defer cancel()
 
-	s, err := b.load(ctx)
+	res, err := allowScript.Run(ctx, b.client, []string{b.key},
+		b.capacity,
+		b.refillRate,
+		time.Now().UnixNano(),
+		1, // requested tokens
+		int64(b.idleTTL().Seconds()),
+	).Result()
 	if err != nil {
-		// Day 8 has no fail-open/fail-closed policy yet (that's Day 18).
-		// Fail closed for now: a Redis hiccup should not silently grant
-		// unlimited requests.
+		// Fail closed for now: a Redis hiccup (or a Lua error) should not
+		// silently grant unlimited requests.
 		return false
 	}
 
-	s = b.refill(s, time.Now())
-	if s.tokens < 1 {
-		_ = b.save(ctx, s) // persist the refill even on rejection
+	// allow.lua returns {allowed, tokens_after, last_refill_after}; only
+	// the first element matters here.
+	fields, ok := res.([]interface{})
+	if !ok || len(fields) < 1 {
 		return false
 	}
-	s.tokens--
-	if err := b.save(ctx, s); err != nil {
+	allowed, ok := fields[0].(int64)
+	if !ok {
 		return false
 	}
-	return true
+	return allowed == 1
 }
 
 // Remaining reports the current token count after applying owed refill,
