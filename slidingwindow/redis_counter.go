@@ -16,9 +16,19 @@ const redisTimeout = 250 * time.Millisecond
 // current-window/previous-window weighting, same math -- currStart,
 // currCount, prevCount just live in a Redis hash instead of struct fields.
 //
-// Day 8 scope: naive, non-atomic, same caveat as tokenbucket.RedisBucket --
-// HGETALL, advance/weight the counts in Go, HSET back. The Lua version
-// (Day 11) replaces this read-modify-write with a single atomic script.
+// Day 8 shipped this as the *naive* version: Allow() did a plain HGETALL,
+// advanced/weighed the counts in Go, then HSET the result back -- three
+// round trips' worth of "read, modify, write" with nothing stopping two
+// concurrent requests for the same key from interleaving in between.
+// TestRedisCounter_ConcurrentAllow_RaceCondition reproduced that race.
+//
+// Day 11: Allow() now runs allow.lua (see lua.go) instead -- the entire
+// read-advance-weigh-decide-write sequence happens as one atomic step
+// inside Redis via EVALSHA, so no other client can interleave between the
+// read and the write. The race test passes unmodified against this
+// version. load/save/advance/weightedCount below are kept for Remaining()
+// and ResetAt(), which only read state and don't need the same atomicity
+// guarantee Allow() does.
 type RedisCounter struct {
 	client *redis.Client
 	key    string // Redis key for this client's counter, e.g. "sw:{alice}"
@@ -70,20 +80,6 @@ func (c *RedisCounter) load(ctx context.Context) (counterState, error) {
 	}, nil
 }
 
-func (c *RedisCounter) save(ctx context.Context, s counterState) error {
-	pipe := c.client.TxPipeline()
-	pipe.HSet(ctx, c.key, map[string]any{
-		"curr_start": s.currStart.UnixNano(),
-		"curr_count": s.currCount,
-		"prev_count": s.prevCount,
-	})
-	// Two full windows of idleness makes both counts irrelevant (see
-	// advance below), so that's the natural point to let Redis reclaim it.
-	pipe.Expire(ctx, c.key, 2*c.window+time.Minute)
-	_, err := pipe.Exec(ctx)
-	return err
-}
-
 // advance mirrors Counter.advanceLocked exactly.
 func (c *RedisCounter) advance(s counterState, now time.Time) counterState {
 	elapsed := now.Sub(s.currStart)
@@ -112,28 +108,35 @@ func (c *RedisCounter) weightedCount(s counterState, now time.Time) float64 {
 }
 
 // Allow reports whether a single request is allowed right now, and
-// records it if so. Naive HGETALL / decide / HSET -- see the type comment.
+// records it if so. Runs allow.lua: HMGET, advance, weigh, decide, HSET
+// and EXPIRE, all inside a single EVALSHA round trip. See the type
+// comment -- this replaces the Day 8 HGETALL-then-HSET version that had a
+// window for two concurrent callers to interleave.
 func (c *RedisCounter) Allow() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
 	defer cancel()
 
-	s, err := c.load(ctx)
+	res, err := allowScript.Run(ctx, c.client, []string{c.key},
+		c.limit,
+		c.window.Nanoseconds(),
+		time.Now().UnixNano(),
+		int64((2*c.window + time.Minute).Seconds()),
+	).Result()
 	if err != nil {
 		return false // fail closed; see tokenbucket.RedisBucket.Allow
 	}
 
-	now := time.Now()
-	s = c.advance(s, now)
-
-	if c.weightedCount(s, now)+1 > float64(c.limit)+epsilon {
-		_ = c.save(ctx, s) // persist the window advance even on rejection
+	// allow.lua returns {allowed, curr_count_after, prev_count_after,
+	// curr_start_after}; only the first element matters here.
+	fields, ok := res.([]interface{})
+	if !ok || len(fields) < 1 {
 		return false
 	}
-	s.currCount++
-	if err := c.save(ctx, s); err != nil {
+	allowed, ok := fields[0].(int64)
+	if !ok {
 		return false
 	}
-	return true
+	return allowed == 1
 }
 
 // Remaining mirrors Counter.Remaining. Same staleness caveat as
