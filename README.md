@@ -10,6 +10,10 @@ memory. Send a `client_key` and an `algorithm` (`"token_bucket"` or
 `"sliding_window"`) and get back `allowed` / `remaining` / `reset_at`, with
 a 429 on rejection.
 
+**Per-client limits.** Different client keys can now have different
+limits, set in a small JSON file (`CONFIG_FILE`) -- see "Per-client limits"
+below. With no file, every client gets the built-in default (5 per 10s).
+
 **Both algorithms are now distributed-safe.** `tokenbucket.RedisBucket.Allow`
 and `slidingwindow.RedisCounter.Allow` each run an atomic Lua script
 (`tokenbucket/lua/allow.lua`, `slidingwindow/lua/allow.lua`) instead of the
@@ -24,8 +28,16 @@ ratelimiter/
 ├── cmd/
 │   ├── server/
 │   │   └── main.go            # HTTP server entrypoint
-│   └── demo/
-│       └── main.go            # standalone CLI demo of the algorithms
+│   ├── demo/
+│   │   └── main.go            # standalone CLI demo of the algorithms
+│   ├── racecheck/
+│   │   └── main.go            # hammer Allow() directly (package-level, no HTTP)
+│   └── httpracecheck/
+│       └── main.go            # hammer POST /check over real HTTP
+├── config/
+│   ├── config.go              # per-client limits: JSON file -> resolver funcs
+│   └── config_test.go
+├── clients.example.json       # sample per-client config
 ├── internal/
 │   └── server/
 │       ├── server.go          # routes + handlers
@@ -174,6 +186,17 @@ Same race tests, same assertions, both now pass unmodified -- that's the
 proof, and `go run ./cmd/racecheck -algo <token_bucket|sliding_window>
 -trials 5` confirms it experimentally outside the test suite too.
 
+**Confirmed one layer up too.** Everything above exercises
+`Allow()` directly -- `racecheck` never touches HTTP. `cmd/httpracecheck`
+repeats the same experiment (300 concurrent goroutines, one shared client
+key, released at once) but as real `POST /check` requests over real HTTP
+against the actual `internal/server.Server` handler, counting `200`s
+instead of `Allow() == true`. Both algorithms land exactly on capacity
+there too --
+`go run ./cmd/httpracecheck -algo <token_bucket|sliding_window> -trials 5`
+-- so the fix holds through the JSON/handler layer, not just at the
+package level.
+
 **Why the fix lives in Lua and not, say, a `WATCH`/`MULTI`/`EXEC`
 transaction:** optimistic locking (`WATCH`) would need a retry loop on
 every contended key, which gets worse the more concurrent traffic there
@@ -195,6 +218,44 @@ that stayed intentionally out of scope for both Lua-script days.
 |---|---|---|
 | `PORT` | `8080` | Port the HTTP server listens on |
 | `REDIS_ADDR` | `localhost:6379` | `host:port` of the Redis instance backing both limiters |
+| `CONFIG_FILE` | *(unset)* | Path to a per-client limits JSON file (see below). Unset = every client uses the built-in default. A file that is missing or invalid makes the server exit at startup. |
+
+## Per-client limits
+
+Copy `clients.example.json`, edit it, and point `CONFIG_FILE` at it:
+
+```bash
+CONFIG_FILE=clients.example.json go run ./cmd/server
+```
+
+```json
+{
+  "default": {
+    "token_bucket":   { "capacity": 5, "refill_per_sec": 0.5 },
+    "sliding_window": { "limit": 5, "window": "10s" }
+  },
+  "clients": {
+    "free-tier-app": { "token_bucket": { "capacity": 2, "refill_per_sec": 0.1 } },
+    "premium-app":   { "token_bucket": { "capacity": 100, "refill_per_sec": 20 } }
+  }
+}
+```
+
+Resolution is per algorithm: **client override > file `default` > built-in
+default**. A client that overrides only `token_bucket` still gets the
+default `sliding_window`. `window` needs a unit (`"10s"`, `"1m"`); a bare
+number is rejected. Unknown fields, zero/negative values, and empty client
+keys are all startup errors -- a typo should fail loudly, not quietly put a
+client on the default limit.
+
+Try it (with the example file, `free-tier-app` gets 2 requests, then 429;
+`premium-app` gets 100):
+
+```bash
+for i in 1 2 3; do curl -s -o /dev/null -w "%{http_code}\n" -X POST localhost:8080/check \
+  -d '{"client_key":"free-tier-app","algorithm":"token_bucket"}'; done
+# 200, 200, 429
+```
 
 ## Design decisions so far
 
@@ -288,6 +349,44 @@ that stayed intentionally out of scope for both Lua-script days.
   its own write-up (what fails alongside Redis, what "closed" costs
   legitimate traffic, etc.). Fail-closed is the safer default to launch
   with in the meantime.
+- **`httpracecheck` spins up the real server in-process by default,
+  rather than requiring `go run ./cmd/server` running in a second
+  terminal.** It builds the same `internal/server.Server` main.go builds
+  and serves it via `httptest.NewServer` -- real HTTP over loopback, not
+  an in-memory fake transport -- so `go run ./cmd/httpracecheck` alone is
+  enough to reproduce the experiment. The `-url` flag is there for
+  pointing it at an already-running instance instead (local `cmd/server`,
+  or the live deployment once it happens), without needing two code
+  paths for "build the request" and "count the response."
+
+- **Per-client limits live in a JSON file, not Redis.** The plan allowed
+  either. The lookup happens on every `/check`, so it needs to be free: a
+  file is parsed once into a map (a map read per request), where a
+  Redis-stored config would add a round trip to the hot path or need a
+  local cache with its own invalidation story. The cost is that changing a
+  limit means editing the file and restarting/redeploying, and every
+  instance must run the same file or the same key would be enforced with
+  different limits on different instances. If runtime changes ever
+  matter, Redis-backed config plus a short TTL cache is the upgrade; the
+  managers only depend on a `func(clientKey) limits`, so it slots in
+  without touching them.
+- **Managers take a resolver `func`, not the `config` package.**
+  `tokenbucket.LimitsResolver` / `slidingwindow.LimitsResolver` are plain
+  function types, and `config.Config`'s methods happen to match them. So
+  neither algorithm package imports `config` (no cycle, each still usable
+  alone), and `NewManager` / `NewRedisManager` kept their signatures --
+  they now just wrap a constant resolver, so no existing test or `cmd/`
+  tool changed.
+- **Limits are passed into the Lua scripts on every call, not stored with
+  the bucket.** So editing a limit takes effect on the next request, with
+  no migration of existing Redis state. Lowering a token bucket's capacity
+  clamps its stored tokens on the next refill. Changing a sliding window's
+  *window* mid-flight briefly mis-weights that client's count for up to
+  about two windows (limit changes have no such effect).
+- **`client_key` is still caller-asserted.** Per-client limits are only as
+  trustworthy as the identity behind them: today any caller can send any
+  `client_key` and claim premium limits. Day 19's API-key auth is what
+  closes that gap.
 
 See `design-doc.md` for the fuller system design writeup (problem,
 requirements, API contract, algorithm trade-offs).
