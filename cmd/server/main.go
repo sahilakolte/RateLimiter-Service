@@ -12,12 +12,15 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"ratelimiter/config"
 	"ratelimiter/internal/server"
 	"ratelimiter/slidingwindow"
 	"ratelimiter/tokenbucket"
 )
 
-// Default limit: 5 requests per 10-second window, per client key
+// Built-in default limit: 5 requests per 10-second window, per client key.
+// Day 13: these are now just the fallback for clients with no override --
+// see CONFIG_FILE below and clients.example.json.
 const (
 	defaultCapacity   = 5   // token bucket: max tokens (= max burst size)
 	defaultRefillRate = 0.5 // token bucket: tokens/sec (= 5 per 10s)
@@ -50,8 +53,28 @@ func main() {
 	}
 	log.Printf("connected to redis at %s", redisAddr)
 
-	tb := tokenbucket.NewRedisManager(rdb, defaultCapacity, defaultRefillRate)
-	sw := slidingwindow.NewRedisManager(rdb, defaultLimit, defaultWindow)
+	// Day 13: per-client limits. With CONFIG_FILE unset every client gets the
+	// built-in defaults (same behavior as before Day 13). With it set, a bad
+	// file is fatal at startup -- silently ignoring it would put every
+	// client on default limits without anyone noticing.
+	builtin := config.Defaults{
+		TokenBucket:   config.TokenBucketLimits{Capacity: defaultCapacity, RefillPerSec: defaultRefillRate},
+		SlidingWindow: config.SlidingWindowLimits{Limit: defaultLimit, Window: config.Duration{Duration: defaultWindow}},
+	}
+	cfg := config.FromDefaults(builtin)
+	if path := os.Getenv("CONFIG_FILE"); path != "" {
+		var err error
+		cfg, err = config.Load(path, builtin)
+		if err != nil {
+			log.Fatalf("loading CONFIG_FILE: %v", err)
+		}
+		log.Printf("loaded client limits from %s (%d per-client overrides)", path, cfg.NumClients())
+	} else {
+		log.Printf("CONFIG_FILE not set; every client uses the built-in default limits")
+	}
+
+	tb := tokenbucket.NewRedisManagerWithLimits(rdb, cfg.TokenBucket)
+	sw := slidingwindow.NewRedisManagerWithLimits(rdb, cfg.SlidingWindow)
 
 	srv := server.New(tb, sw)
 	srv.Addr = ":" + port

@@ -3,20 +3,27 @@ package tokenbucket
 import "sync"
 
 // Manager holds one Bucket per client key. It's the thing the /check
-// handler will eventually call into. All buckets currently
-// share the same capacity/refill rate
+// handler will eventually call into. Each bucket's capacity/refill rate
+// comes from the manager's LimitsResolver, looked up when the bucket is
+// first created for a key.
 type Manager struct {
-	mu           sync.Mutex
-	buckets      map[string]*Bucket
-	capacity     float64
-	refillPerSec float64
+	mu      sync.Mutex
+	buckets map[string]*Bucket
+	limits  LimitsResolver
 }
 
+// NewManager gives every client key the same limits.
 func NewManager(capacity, refillRatePerSecond float64) *Manager {
+	return NewManagerWithLimits(constantLimits(capacity, refillRatePerSecond))
+}
+
+// NewManagerWithLimits resolves limits per client key. Note the
+// limits are fixed for a key's lifetime in this in-memory manager: a bucket
+// is built once, on first use, and keeps the limits it was built with.
+func NewManagerWithLimits(limits LimitsResolver) *Manager {
 	return &Manager{
-		buckets:      make(map[string]*Bucket),
-		capacity:     capacity,
-		refillPerSec: refillRatePerSecond,
+		buckets: make(map[string]*Bucket),
+		limits:  limits,
 	}
 }
 
@@ -42,7 +49,8 @@ func (m *Manager) bucketFor(clientKey string) *Bucket {
 
 	b, ok := m.buckets[clientKey]
 	if !ok {
-		b = NewBucket(m.capacity, m.refillPerSec)
+		capacity, refillPerSec := m.limits(clientKey)
+		b = NewBucket(capacity, refillPerSec)
 		m.buckets[clientKey] = b
 	}
 	return b

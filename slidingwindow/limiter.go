@@ -18,6 +18,18 @@ type CounterManager interface {
 	Get(clientKey string) Limiter
 }
 
+// LimitsResolver returns the request limit and window to use for a client
+// key. Managers call it whenever they build a handle for a key, so
+// different clients can have different limits. It must be safe for
+// concurrent use and cheap -- it runs on every /check.
+type LimitsResolver func(clientKey string) (limit int, window time.Duration)
+
+// constantLimits is the resolver behind NewManager/NewRedisManager: every
+// client key gets the same limits.
+func constantLimits(limit int, window time.Duration) LimitsResolver {
+	return func(string) (int, time.Duration) { return limit, window }
+}
+
 var (
 	_ Limiter        = (*Counter)(nil)
 	_ CounterManager = (*Manager)(nil)

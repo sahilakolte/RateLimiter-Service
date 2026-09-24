@@ -1,0 +1,19 @@
+{
+  "default": {
+    "token_bucket":   { "capacity": 5, "refill_per_sec": 0.5 },
+    "sliding_window": { "limit": 5, "window": "10s" }
+  },
+  "clients": {
+    "free-tier-app": {
+      "token_bucket":   { "capacity": 2, "refill_per_sec": 0.1 },
+      "sliding_window": { "limit": 2, "window": "10s" }
+    },
+    "premium-app": {
+      "token_bucket":   { "capacity": 100, "refill_per_sec": 20 },
+      "sliding_window": { "limit": 100, "window": "10s" }
+    },
+    "partner-batch-job": {
+      "sliding_window": { "limit": 1000, "window": "1m" }
+    }
+  }
+}

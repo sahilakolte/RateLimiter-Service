@@ -19,6 +19,18 @@ type BucketManager interface {
 	Get(clientKey string) Limiter
 }
 
+// LimitsResolver returns the capacity and refill rate (tokens/sec) to use for
+// a client key. Managers call it whenever they build a handle for a key, so
+// different clients can have different limits. It must be safe for
+// concurrent use and cheap -- it runs on every /check.
+type LimitsResolver func(clientKey string) (capacity, refillPerSec float64)
+
+// constantLimits is the resolver behind NewManager/NewRedisManager: every
+// client key gets the same limits.
+func constantLimits(capacity, refillPerSec float64) LimitsResolver {
+	return func(string) (float64, float64) { return capacity, refillPerSec }
+}
+
 var (
 	_ Limiter       = (*Bucket)(nil)
 	_ BucketManager = (*Manager)(nil)

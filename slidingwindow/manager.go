@@ -7,19 +7,26 @@ import (
 
 // Manager holds one Counter per client key. It's the thing the /check
 // handler will eventually call into for the "sliding_window" algorithm.
-// All counters currently share the same limit/window.
+// Each counter's limit/window comes from the manager's LimitsResolver,
+// looked up when the counter is first created for a key.
 type Manager struct {
 	mu       sync.Mutex
 	counters map[string]*Counter
-	limit    int
-	window   time.Duration
+	limits   LimitsResolver
 }
 
+// NewManager gives every client key the same limit/window.
 func NewManager(limit int, window time.Duration) *Manager {
+	return NewManagerWithLimits(constantLimits(limit, window))
+}
+
+// NewManagerWithLimits resolves limits per client key. As with
+// tokenbucket.NewManagerWithLimits, limits are fixed for a key's lifetime
+// in this in-memory manager.
+func NewManagerWithLimits(limits LimitsResolver) *Manager {
 	return &Manager{
 		counters: make(map[string]*Counter),
-		limit:    limit,
-		window:   window,
+		limits:   limits,
 	}
 }
 
@@ -44,7 +51,8 @@ func (m *Manager) counterFor(clientKey string) *Counter {
 
 	c, ok := m.counters[clientKey]
 	if !ok {
-		c = NewCounter(m.limit, m.window)
+		limit, window := m.limits(clientKey)
+		c = NewCounter(limit, window)
 		m.counters[clientKey] = c
 	}
 	return c
