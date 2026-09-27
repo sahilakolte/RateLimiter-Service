@@ -72,7 +72,8 @@ Both will be implemented so the trade-off is a talking point, not just a claim, 
 
 For current development: 5 requests per 10-second window per client key, configurable later. Real numbers will come from per-client config and load test results.
 
-## 6. Open questions / decisions to revisit
+## 7. Open questions / decisions to revisit
 
 - Fail-open or fail-closed if the limiter's own dependency (later: Redis) is down?
 - Exact limit values per tier
+- Per-client config is a static file today (edit + restart). Move to Redis-backed config with a short-TTL local cache if limits need to change at runtime without a redeploy.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,5 +141,77 @@ func TestCheck_InvalidJSON_Returns400(t *testing.T) {
 	rec := doCheck(t, srv, `not json`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid JSON body, got %d", rec.Code)
+	}
+}
+
+// /check honors per-client limits -- same algorithm, same endpoint,
+// different client keys, different limits.
+func TestCheck_PerClientLimits(t *testing.T) {
+	limitFor := func(key string) int {
+		if key == "premium" {
+			return 4
+		}
+		return 1
+	}
+
+	for _, algo := range []string{"token_bucket", "sliding_window"} {
+		t.Run(algo, func(t *testing.T) {
+			// Fresh server per algorithm so no state is shared between subtests.
+			srv := New(
+				tokenbucket.NewManagerWithLimits(func(key string) (float64, float64) { return float64(limitFor(key)), 0 }),
+				slidingwindow.NewManagerWithLimits(func(key string) (int, time.Duration) { return limitFor(key), time.Hour }),
+			)
+
+			for _, client := range []string{"premium", "free"} {
+				allowed := 0
+				for i := 0; i < 10; i++ {
+					rec := doCheck(t, srv, `{"client_key":"`+client+`","algorithm":"`+algo+`"}`)
+					if rec.Code == http.StatusOK {
+						allowed++
+					}
+				}
+				if want := limitFor(client); allowed != want {
+					t.Fatalf("%s: %d allowed, want %d", client, allowed, want)
+				}
+			}
+		})
+	}
+}
+
+// /metrics exposes Prometheus-format counters/histograms that
+// reflect real traffic through /check. Package-level collectors
+// (internal/metrics) are shared across every test in this binary, so this
+// only asserts presence of the label combinations this test itself
+// produces -- not exact counts, which other tests in the package also
+// contribute to.
+func TestMetrics_ExposedAndUpdated(t *testing.T) {
+	srv := newTestServer()
+
+	// capacity 2: first two allowed, third rejected -- exercises both
+	// allowed="true" and allowed="false" for token_bucket.
+	doCheck(t, srv, `{"client_key":"metrics-client","algorithm":"token_bucket"}`)
+	doCheck(t, srv, `{"client_key":"metrics-client","algorithm":"token_bucket"}`)
+	doCheck(t, srv, `{"client_key":"metrics-client","algorithm":"token_bucket"}`)
+	// unknown algorithm -- exercises checkErrorsTotal.
+	doCheck(t, srv, `{"client_key":"metrics-client","algorithm":"bogus"}`)
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics: expected 200, got %d", rec.Code)
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		`ratelimiter_check_requests_total{algorithm="token_bucket",allowed="true"}`,
+		`ratelimiter_check_requests_total{algorithm="token_bucket",allowed="false"}`,
+		`ratelimiter_check_errors_total{reason="unknown_algorithm"}`,
+		"ratelimiter_check_duration_seconds",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q\n--- body (truncated) ---\n%.2000s", want, body)
+		}
 	}
 }

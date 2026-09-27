@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"time"
 
+	"ratelimiter/internal/metrics"
 	"ratelimiter/slidingwindow"
 	"ratelimiter/tokenbucket"
 )
@@ -53,6 +54,7 @@ func New(tb tokenbucket.BucketManager, sw slidingwindow.CounterManager) *http.Se
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("POST /check", s.handleCheck)
+	mux.Handle("GET /metrics", metrics.Handler())
 
 	return &http.Server{
 		Handler:      mux,
@@ -101,27 +103,34 @@ var errUnknownAlgorithm = errors.New("unknown algorithm")
 
 // handleCheck is the core of the service: given a client key and an
 // algorithm choice, decide allow/deny and report back the standard
-// allowed/remaining/reset_at metadata.
-//
-// Both limiter algorithms are still single-node/in-memory at this point
-// so right now this handler is only correct within a single running instance.
+// allowed/remaining/reset_at metadata. Every path through this handler
+// records exactly one metric (internal/metrics): the three 400s
+// each bump checkErrorsTotal with a distinct reason, and a completed
+// decision bumps checkRequestsTotal/checkDurationSeconds -- so the two
+// families of counters partition all /check traffic between them with no
+// overlap and no gap.
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	var req checkRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		metrics.ObserveError("invalid_json")
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 
 	if req.ClientKey == "" {
+		metrics.ObserveError("missing_client_key")
 		writeError(w, http.StatusBadRequest, "client_key is required")
 		return
 	}
 
+	start := time.Now()
 	allowed, remaining, resetAt, err := s.evaluate(req.Algorithm, req.ClientKey)
 	if err != nil {
+		metrics.ObserveError("unknown_algorithm")
 		writeError(w, http.StatusBadRequest, `algorithm must be "token_bucket" or "sliding_window"`)
 		return
 	}
+	metrics.ObserveCheck(string(req.Algorithm), allowed, time.Since(start))
 
 	status := http.StatusOK
 	if !allowed {

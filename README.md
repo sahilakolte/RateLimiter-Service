@@ -10,6 +10,9 @@ memory. Send a `client_key` and an `algorithm` (`"token_bucket"` or
 `"sliding_window"`) and get back `allowed` / `remaining` / `reset_at`, with
 a 429 on rejection.
 
+**Metrics.** `GET /metrics` exposes Prometheus-format counters and
+a latency histogram for every `/check` request -- see "Metrics" below.
+
 **Per-client limits.** Different client keys can now have different
 limits, set in a small JSON file (`CONFIG_FILE`) -- see "Per-client limits"
 below. With no file, every client gets the built-in default (5 per 10s).
@@ -39,6 +42,9 @@ ratelimiter/
 │   └── config_test.go
 ├── clients.example.json       # sample per-client config
 ├── internal/
+│   ├── metrics/
+│   │   ├── metrics.go          # Prometheus collectors + GET /metrics handler
+│   │   └── metrics_test.go
 │   └── server/
 │       ├── server.go          # routes + handlers
 │       └── server_test.go
@@ -117,7 +123,16 @@ lives there.
    {"status":"ok"}
    ```
 
-4. **Hit `/check`:**
+4. **Hit `/metrics`:**
+
+   ```bash
+   curl -s http://localhost:8080/metrics | grep ratelimiter_
+   ```
+
+   Empty until at least one `/check` request has happened -- see "Metrics"
+   below for what's exposed.
+
+5. **Hit `/check`:**
 
    ```bash
    curl -s -X POST http://localhost:8080/check \
@@ -138,7 +153,7 @@ lives there.
    `client_key`, an unrecognized `algorithm`, or invalid JSON all return
    `400` with `{"error": "..."}`.
 
-5. **Run tests:**
+6. **Run tests:**
 
    ```bash
    go test ./...
@@ -152,7 +167,7 @@ lives there.
    go test ./slidingwindow/... -race
    ```
 
-6. **Try the algorithms without the HTTP layer:**
+7. **Try the algorithms without the HTTP layer:**
 
    ```bash
    go run ./cmd/demo
@@ -161,6 +176,32 @@ lives there.
    Prints a burst/refill/multi-client walkthrough straight against the
    `tokenbucket` package — handy for building intuition before the
    `/check` endpoint exists.
+
+## Metrics
+
+`GET /metrics` serves Prometheus text-exposition format via
+`github.com/prometheus/client_golang`. Three metrics, all under the
+`ratelimiter_` namespace:
+
+| Metric | Type | Labels | What it answers |
+|---|---|---|---|
+| `ratelimiter_check_requests_total` | counter | `algorithm`, `allowed` | How many `/check` requests reached a decision, and how many were allowed vs rejected, per algorithm |
+| `ratelimiter_check_errors_total` | counter | `reason` (`invalid_json`, `missing_client_key`, `unknown_algorithm`) | How many `/check` requests never reached a decision -- almost always a broken caller integration, not a client hitting its limit |
+| `ratelimiter_check_duration_seconds` | histogram | `algorithm` | How long a decision takes to compute (the design doc's sub-10ms target) |
+
+```bash
+curl -s http://localhost:8080/check -X POST -d '{"client_key":"alice","algorithm":"token_bucket"}' >/dev/null
+curl -s http://localhost:8080/metrics | grep ratelimiter_check_requests_total
+# ratelimiter_check_requests_total{algorithm="token_bucket",allowed="true"} 1
+```
+
+`allowed`/`rejected` totals for one algorithm: `sum(rate(ratelimiter_check_requests_total{algorithm="token_bucket"}[5m])) by (allowed)`.
+p99 decision latency: `histogram_quantile(0.99, rate(ratelimiter_check_duration_seconds_bucket[5m]))`.
+
+Metrics are process-global, not per-instance-tagged here -- when this runs
+as multiple instances behind a load balancer (the whole point of the Redis
+work), a real Prometheus scrape config adds the `instance` label itself; no
+extra code needed on this side for that.
 
 ## Distributed correctness
 
@@ -342,6 +383,21 @@ for i in 1 2 3; do curl -s -o /dev/null -w "%{http_code}\n" -X POST localhost:80
   `load()` (and `refill()`/`advance()`/`weightedCount()`) around for
   `Remaining()`/`ResetAt()`, which still do a read-only, non-atomic
   round trip -- see "What's still open" above.
+- **Metrics are package-level vars in `internal/metrics`, registered once
+  via `promauto` at package init, not fields threaded through
+  `server.New`.** There's exactly one `/metrics` per process, so there's
+  nothing to parameterize per server -- and `server_test.go` builds many
+  `*http.Server`s in one test binary; registering inside `New()` would
+  panic the second time with "duplicate metrics collector registration"
+  against the shared default registry. A package-level var's initializer
+  runs exactly once no matter how many servers get built afterward.
+- **`checksTotal`/`checkErrorsTotal` are two counters, not one with an
+  `outcome` label spanning "allowed", "rejected", and "error".** The two
+  answer different on-call questions -- a rejection-rate spike means
+  clients are hitting real limits (maybe raise them); an error-rate spike
+  means a caller is sending malformed requests (a client bug, not a
+  limiter problem) -- so they're worth graphing and alerting on
+  separately, which a single conflated counter would make harder.
 - **Fail closed on a Redis error, for now.** If a `RedisBucket`/
   `RedisCounter` call can't reach Redis, `Allow()` returns `false` rather
   than `true`. This is a placeholder, not the real decision -- later test is
