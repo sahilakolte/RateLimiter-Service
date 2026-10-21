@@ -32,7 +32,9 @@ x-app-env: &app-env
 x-app: &app
   build: .
   volumes:
-    - ./clients.example.json:/etc/ratelimiter/clients.json:ro
+    # CLIENTS_FILE swaps in a different limits file, e.g. the load
+    # test's (loadtest/run.sh sets it). Default: the example config.
+    - ${CLIENTS_FILE:-./clients.example.json}:/etc/ratelimiter/clients.json:ro
   depends_on:
     redis:
       condition: service_healthy
@@ -105,6 +107,20 @@ services:
     depends_on:
       - prometheus
     restart: unless-stopped
+
+  # k6 load generator. Only started on demand, never by `up`:
+  #   docker compose --profile loadtest run --rm --no-deps k6 run /loadtest/throughput.js
+  # Runs inside the compose network and targets app1:8080 / app2:8080
+  # directly, so the numbers don't include Docker's host port-forwarding.
+  # loadtest/run.sh wraps all of this.
+  k6:
+    image: grafana/k6:0.54.0
+    profiles: ["loadtest"]
+    working_dir: /loadtest
+    volumes:
+      - ./loadtest:/loadtest
+    environment:
+      BASE_URLS: http://app1:8080,http://app2:8080
 
 volumes:
   redis-data:

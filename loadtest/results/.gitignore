@@ -1,0 +1,5 @@
+# Raw run output (k6 JSON summaries, Prometheus snapshots) stays local.
+# Commit only the run you quote in the README, e.g.:
+#   git add -f loadtest/results/2026-10-22_1930/
+*
+!.gitignore

@@ -1,0 +1,12 @@
+{
+  "default": {
+    "token_bucket":   { "capacity": 1000000000, "refill_per_sec": 1000000000 },
+    "sliding_window": { "limit": 1000000000, "window": "10s" }
+  },
+  "clients": {
+    "hot-tb-100":  { "token_bucket":   { "capacity": 100,  "refill_per_sec": 0.000001 } },
+    "hot-tb-1000": { "token_bucket":   { "capacity": 1000, "refill_per_sec": 0.000001 } },
+    "hot-sw-100":  { "sliding_window": { "limit": 100,  "window": "1h" } },
+    "hot-sw-1000": { "sliding_window": { "limit": 1000, "window": "1h" } }
+  }
+}
