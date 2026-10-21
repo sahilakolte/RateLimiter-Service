@@ -56,17 +56,26 @@ var (
 	// also what will validate the design doc's "sub-10ms overhead" target
 	// once load testing (Week 4) gives real traffic to measure under.
 	//
-	// prometheus.DefBuckets (5ms..10s) is a reasonable starting point for a
-	// target this low -- most of the resolution that matters is in its
-	// lower buckets (5ms, 10ms, 25ms...). Revisit with real load-test
-	// numbers rather than guessing tighter buckets now.
+	// Buckets: started with prometheus.DefBuckets (5ms..10s). Once
+	// the Grafana dashboard existed it was obvious that a local
+	// Redis round trip is well under 5ms, so every observation landed in
+	// the first bucket and p50/p99 were both reported as "<= 5ms" -- useless
+	// for the load-test numbers. These buckets add sub-millisecond
+	// resolution and stop at 1s (anything slower than that is an outage,
+	// not a latency measurement).
 	checkDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: namespace,
 		Name:      "check_duration_seconds",
 		Help:      "Time to evaluate a /check request's limiter decision, by algorithm.",
-		Buckets:   prometheus.DefBuckets,
+		Buckets:   latencyBuckets,
 	}, []string{"algorithm"})
 )
+
+// latencyBuckets are the histogram upper bounds, in seconds:
+// 0.25ms .. 1s, dense below 10ms where the design doc's target lives.
+var latencyBuckets = []float64{
+	0.00025, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1,
+}
 
 // ObserveCheck records one completed limiter decision: which algorithm ran,
 // whether it allowed the request, and how long evaluate() took.

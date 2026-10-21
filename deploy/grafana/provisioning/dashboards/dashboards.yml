@@ -1,0 +1,12 @@
+# Loads every dashboard JSON in /etc/grafana/dashboards (mounted from
+# deploy/grafana/dashboards in docker-compose.yml).
+apiVersion: 1
+
+providers:
+  - name: ratelimiter
+    folder: ""
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/dashboards

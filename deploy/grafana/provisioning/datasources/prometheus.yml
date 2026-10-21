@@ -1,0 +1,14 @@
+# Auto-provisioned Prometheus data source. The fixed uid is what the
+# dashboard JSON refers to, so the dashboard works with zero clicking.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s

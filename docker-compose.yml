@@ -1,11 +1,36 @@
-# Local dev infra for RateLimiter-as-a-Service.
+# Full local stack for RateLimiter-as-a-Service.
 #
-# As of Day 8, the app actually depends on this: both limiter algorithms
-# are Redis-backed now, so `go run ./cmd/server` needs this running first.
-# The app itself still runs on the host with `go run` for now (faster
-# feedback loop) -- it gets containerized on Day 25.
+#   docker compose up -d --build     # everything: Redis, 2 app instances, Prometheus, Grafana
+#   docker compose up -d redis       # just Redis, for `go run ./cmd/server` on the host
 #
-# Prometheus + Grafana get added to this file in Week 3 (Day 16).
+# Two app instances share ONE Redis. That's the whole point of the Redis +
+# Lua work: a client can hit app1 and app2 alternately and still only get
+# its limit once, not once per instance.
+#
+#   app1        http://localhost:8081
+#   app2        http://localhost:8082
+#   Prometheus  http://localhost:9090
+#   Grafana     http://localhost:3000   (dashboard: "RateLimiter")
+#
+# Host port 8080 is left free on purpose so `go run ./cmd/server` still
+# works next to the containers.
+
+# No `image:` tag here on purpose: app1 and app2 both build from this
+# anchor, and if they shared one tag, Compose's parallel build would try to
+# write that tag twice and fail with 'image ... already exists'. Without a
+# tag each gets its own name (ratelimiter-app1 / ratelimiter-app2); the
+# second build is served from the build cache, so it costs nothing.
+x-app: &app
+  build: .
+  environment:
+    REDIS_ADDR: redis:6379
+    CONFIG_FILE: /etc/ratelimiter/clients.json
+  volumes:
+    - ./clients.example.json:/etc/ratelimiter/clients.json:ro
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
 
 services:
   redis:
@@ -22,5 +47,54 @@ services:
       timeout: 3s
       retries: 5
 
+  app1:
+    <<: *app
+    container_name: ratelimiter-app1
+    ports:
+      - "8081:8080"
+
+  app2:
+    <<: *app
+    container_name: ratelimiter-app2
+    ports:
+      - "8082:8080"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: ratelimiter-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - app1
+      - app2
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: ratelimiter-grafana
+    environment:
+      # Local demo only: open dashboards without logging in.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/ratelimiter.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
 volumes:
   redis-data:
+  prometheus-data:
+  grafana-data:
