@@ -573,7 +573,7 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 24,
+        "w": 12,
         "x": 0,
         "y": 20
       },
@@ -585,6 +585,62 @@
           },
           "expr": "sum by (reason) (rate(ratelimiter_check_errors_total[$__rate_interval]))",
           "legendFormat": "{{reason}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Redis failures (fail-mode decisions)",
+      "description": "Decisions made by FAIL_MODE because Redis couldn't answer. Should be zero. fail_mode=open means these requests were let through unchecked; closed means they got 503.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 20
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (instance, fail_mode) (rate(ratelimiter_backend_errors_total[$__rate_interval]))",
+          "legendFormat": "{{instance}} fail_mode={{fail_mode}}",
           "refId": "A",
           "range": true,
           "instant": false

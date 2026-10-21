@@ -2,6 +2,7 @@ package tokenbucket
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -74,7 +75,7 @@ func (b *RedisBucket) load(ctx context.Context) (bucketState, error) {
 	if err != nil {
 		return bucketState{}, err
 	}
-	lastRefillUnixNano, err := strconv.ParseInt(res["last_refill"], 10, 64)
+	lastRefillUnixNano, err := parseUnixNano(res["last_refill"])
 	if err != nil {
 		return bucketState{}, err
 	}
@@ -125,9 +126,24 @@ func (b *RedisBucket) refill(s bucketState, now time.Time) bucketState {
 
 // Allow attempts to consume 1 token via allow.lua: HMGET, refill, decide,
 // HSET and EXPIRE, all inside a single EVALSHA round trip. See the type
-// comment -- this replaces HGETALL-then-HSET version that had a
+// comment -- this replaces the HGETALL-then-HSET version that had a
 // window for two concurrent callers to interleave.
+//
+// Allow satisfies the Limiter interface and fails closed: any Redis error
+// counts as "not allowed". The HTTP server doesn't use it -- it calls
+// TryAllow so it can see the error and apply the configured fail mode.
+// Allow stays for the race tests and cmd/racecheck, where
+// "never over-allow" is exactly the property being measured.
 func (b *RedisBucket) Allow() bool {
+	allowed, err := b.TryAllow()
+	return err == nil && allowed
+}
+
+// TryAllow is Allow with the error surfaced instead of swallowed. A
+// non-nil error means Redis could not make a decision (unreachable,
+// timed out after redisTimeout, script error, or an unexpected reply);
+// allowed is meaningless in that case and the caller decides what to do.
+func (b *RedisBucket) TryAllow() (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
 	defer cancel()
 
@@ -139,22 +155,20 @@ func (b *RedisBucket) Allow() bool {
 		int64(b.idleTTL().Seconds()),
 	).Result()
 	if err != nil {
-		// Fail closed for now: a Redis hiccup (or a Lua error) should not
-		// silently grant unlimited requests.
-		return false
+		return false, fmt.Errorf("token bucket allow.lua on %s: %w", b.key, err)
 	}
 
 	// allow.lua returns {allowed, tokens_after, last_refill_after}; only
 	// the first element matters here.
 	fields, ok := res.([]interface{})
 	if !ok || len(fields) < 1 {
-		return false
+		return false, fmt.Errorf("token bucket allow.lua on %s: unexpected reply %v", b.key, res)
 	}
 	allowed, ok := fields[0].(int64)
 	if !ok {
-		return false
+		return false, fmt.Errorf("token bucket allow.lua on %s: unexpected allowed field %v", b.key, fields[0])
 	}
-	return allowed == 1
+	return allowed == 1, nil
 }
 
 // Remaining reports the current token count after applying owed refill,
@@ -190,4 +204,28 @@ func (b *RedisBucket) ResetAt() time.Time {
 	deficit := 1 - s.tokens
 	secondsUntilToken := deficit / b.refillRate
 	return time.Now().Add(time.Duration(secondsUntilToken * float64(time.Second)))
+}
+
+// parseUnixNano reads a unix-nanosecond timestamp written by allow.lua.
+//
+// bug fix: Lua 5.1 has only doubles, and tostring() of a value this
+// large (~1.79e18) produces scientific notation like "1.7925921786011e+18",
+// not an integer string. load() used to strconv.ParseInt it, which failed
+// on every key ever touched by the Lua script -- so since Days 10-11,
+// Remaining() silently returned 0 and ResetAt() returned "now" for every
+// Redis-backed request. The allow/deny decision (inside Lua) was never
+// affected; only the response metadata was wrong. Found on while
+// reading the new structured logs ("remaining":0 on a client's first
+// request). ParseInt first for keys written in integer form, ParseFloat as
+// the fallback; the float form carries ~14 significant digits, i.e.
+// ~0.1ms of precision, which is irrelevant for limits measured in seconds.
+func parseUnixNano(s string) (int64, error) {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, err
+	}
+	return int64(f), nil
 }

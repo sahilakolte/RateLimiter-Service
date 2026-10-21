@@ -43,3 +43,15 @@ func TestObserveError_AppearsInHandlerOutput(t *testing.T) {
 		t.Fatalf("missing invalid_json in metrics output:\n%s", rec.Body.String())
 	}
 }
+
+func TestObserveBackendError_AppearsInHandlerOutput(t *testing.T) {
+	ObserveBackendError("token_bucket", "open")
+
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+
+	want := `ratelimiter_backend_errors_total{algorithm="token_bucket",fail_mode="open"}`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("missing %q in metrics output", want)
+	}
+}

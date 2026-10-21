@@ -1,6 +1,7 @@
 // Package metrics is the Prometheus instrumentation for the rate limiter
-// (Day 15). It defines three metrics -- requests by outcome, requests that
-// never reached a decision, and decision latency -- and a handler that
+// It defines four metrics -- requests by outcome, requests that
+// never reached a decision, decision latency, and decisions made
+// by the fail mode because Redis was unavailable -- and a handler that
 // serves them at GET /metrics.
 //
 // The collectors are package-level vars, registered once via promauto at
@@ -71,6 +72,24 @@ var (
 	}, []string{"algorithm"})
 )
 
+var (
+	// backendErrorsTotal counts /check requests where Redis could not make
+	// the decision (unreachable, timed out, script error), so the server
+	// fell back to its fail mode instead. Labeled by algorithm and
+	// by which fail mode was applied, so a dashboard can show both "Redis
+	// is erroring" and "...and we're currently letting everything through"
+	// (fail_mode="open") vs "...and rejecting everything" (fail_mode="closed").
+	//
+	// These requests are ALSO counted in check_requests_total with the
+	// fallback outcome -- they did get an answer -- so this counter is the
+	// "how many of those answers were guesses" overlay, not a partition.
+	backendErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "backend_errors_total",
+		Help:      "Total /check requests where the limiter backend (Redis) failed and the fail mode decided instead, by algorithm and fail mode.",
+	}, []string{"algorithm", "fail_mode"})
+)
+
 // latencyBuckets are the histogram upper bounds, in seconds:
 // 0.25ms .. 1s, dense below 10ms where the design doc's target lives.
 var latencyBuckets = []float64{
@@ -90,6 +109,13 @@ func ObserveCheck(algorithm string, allowed bool, duration time.Duration) {
 // unbounded reason string would let a hostile caller blow up cardinality.
 func ObserveError(reason string) {
 	errorsTotal.WithLabelValues(reason).Inc()
+}
+
+// ObserveBackendError records a /check request whose decision came from
+// the fail mode because Redis couldn't answer. failMode is "open" or
+// "closed".
+func ObserveBackendError(algorithm, failMode string) {
+	backendErrorsTotal.WithLabelValues(algorithm, failMode).Inc()
 }
 
 func boolLabel(b bool) string {

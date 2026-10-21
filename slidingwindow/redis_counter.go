@@ -2,6 +2,7 @@ package slidingwindow
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -61,7 +62,7 @@ func (c *RedisCounter) load(ctx context.Context) (counterState, error) {
 		return counterState{currStart: time.Now()}, nil
 	}
 
-	currStartUnixNano, err := strconv.ParseInt(res["curr_start"], 10, 64)
+	currStartUnixNano, err := parseUnixNano(res["curr_start"])
 	if err != nil {
 		return counterState{}, err
 	}
@@ -113,6 +114,14 @@ func (c *RedisCounter) weightedCount(s counterState, now time.Time) float64 {
 // comment -- this replaces the Day 8 HGETALL-then-HSET version that had a
 // window for two concurrent callers to interleave.
 func (c *RedisCounter) Allow() bool {
+	allowed, err := c.TryAllow()
+	return err == nil && allowed // fail closed; see tokenbucket.RedisBucket.Allow
+}
+
+// TryAllow is Allow with the error surfaced instead of swallowed, so the
+// HTTP server can apply its configured fail mode. Same contract
+// as tokenbucket.RedisBucket.TryAllow.
+func (c *RedisCounter) TryAllow() (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
 	defer cancel()
 
@@ -123,20 +132,20 @@ func (c *RedisCounter) Allow() bool {
 		int64((2*c.window + time.Minute).Seconds()),
 	).Result()
 	if err != nil {
-		return false // fail closed; see tokenbucket.RedisBucket.Allow
+		return false, fmt.Errorf("sliding window allow.lua on %s: %w", c.key, err)
 	}
 
 	// allow.lua returns {allowed, curr_count_after, prev_count_after,
 	// curr_start_after}; only the first element matters here.
 	fields, ok := res.([]interface{})
 	if !ok || len(fields) < 1 {
-		return false
+		return false, fmt.Errorf("sliding window allow.lua on %s: unexpected reply %v", c.key, res)
 	}
 	allowed, ok := fields[0].(int64)
 	if !ok {
-		return false
+		return false, fmt.Errorf("sliding window allow.lua on %s: unexpected allowed field %v", c.key, fields[0])
 	}
-	return allowed == 1
+	return allowed == 1, nil
 }
 
 // Remaining mirrors Counter.Remaining. Same staleness caveat as
@@ -183,4 +192,28 @@ func (c *RedisCounter) ResetAt() time.Time {
 	neededFrac := headroom / float64(s.prevCount)
 	elapsed := c.window.Seconds() * (1 - neededFrac)
 	return s.currStart.Add(time.Duration(elapsed * float64(time.Second)))
+}
+
+// parseUnixNano reads a unix-nanosecond timestamp written by allow.lua.
+//
+// bug fix: Lua 5.1 has only doubles, and tostring() of a value this
+// large (~1.79e18) produces scientific notation like "1.7925921786011e+18",
+// not an integer string. load() used to strconv.ParseInt it, which failed
+// on every key ever touched by the Lua script -- so since Days 10-11,
+// Remaining() silently returned 0 and ResetAt() returned "now" for every
+// Redis-backed request. The allow/deny decision (inside Lua) was never
+// affected; only the response metadata was wrong. Found on while
+// reading the new structured logs ("remaining":0 on a client's first
+// request). ParseInt first for keys written in integer form, ParseFloat as
+// the fallback; the float form carries ~14 significant digits, i.e.
+// ~0.1ms of precision, which is irrelevant for limits measured in seconds.
+func parseUnixNano(s string) (int64, error) {
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, err
+	}
+	return int64(f), nil
 }

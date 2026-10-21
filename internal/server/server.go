@@ -10,6 +10,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"net/http"
 	"time"
@@ -43,13 +44,26 @@ const (
 type Server struct {
 	tokenBuckets   tokenbucket.BucketManager
 	slidingWindows slidingwindow.CounterManager
+	failMode       FailMode     // what to answer when Redis can't decide
+	logger         *slog.Logger // structured request-level logs
 }
 
 // New builds an *http.Server with all routes registered, ready to
 // ListenAndServe. tb and sw must be non-nil; the /check handler dispatches
 // to whichever one the request's "algorithm" field names.
-func New(tb tokenbucket.BucketManager, sw slidingwindow.CounterManager) *http.Server {
-	s := &Server{tokenBuckets: tb, slidingWindows: sw}
+//
+// opts are optional: WithFailMode and WithLogger. Variadic so
+// existing callers -- server_test.go, cmd/httpracecheck -- didn't change.
+func New(tb tokenbucket.BucketManager, sw slidingwindow.CounterManager, opts ...Option) *http.Server {
+	s := &Server{
+		tokenBuckets:   tb,
+		slidingWindows: sw,
+		failMode:       FailOpen,
+		logger:         slog.Default(),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
@@ -104,73 +118,151 @@ var errUnknownAlgorithm = errors.New("unknown algorithm")
 // handleCheck is the core of the service: given a client key and an
 // algorithm choice, decide allow/deny and report back the standard
 // allowed/remaining/reset_at metadata. Every path through this handler
-// records exactly one metric (internal/metrics): the three 400s
-// each bump checkErrorsTotal with a distinct reason, and a completed
-// decision bumps checkRequestsTotal/checkDurationSeconds -- so the two
-// families of counters partition all /check traffic between them with no
-// overlap and no gap.
+// records exactly one of: checkErrorsTotal (the three 400s, each with a
+// distinct reason) or checkRequestsTotal/checkDurationSeconds (a
+// decision). Those two families partition all /check traffic. A decision
+// that came from the fail mode is additionally counted in
+// backendErrorsTotal -- an overlay, not a third partition.
+//
+// Logging: one structured line per rejection, per bad request and
+// per backend error. Allowed requests are deliberately not logged -- they
+// are the hot path, and the metrics already count them.
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	var req checkRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		metrics.ObserveError("invalid_json")
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		s.badRequest(w, "invalid_json", "invalid JSON body", req)
 		return
 	}
 
 	if req.ClientKey == "" {
-		metrics.ObserveError("missing_client_key")
-		writeError(w, http.StatusBadRequest, "client_key is required")
+		s.badRequest(w, "missing_client_key", "client_key is required", req)
 		return
 	}
 
 	start := time.Now()
-	allowed, remaining, resetAt, err := s.evaluate(req.Algorithm, req.ClientKey)
-	if err != nil {
-		metrics.ObserveError("unknown_algorithm")
-		writeError(w, http.StatusBadRequest, `algorithm must be "token_bucket" or "sliding_window"`)
+	d, err := s.evaluate(req.Algorithm, req.ClientKey)
+	if errors.Is(err, errUnknownAlgorithm) {
+		s.badRequest(w, "unknown_algorithm", `algorithm must be "token_bucket" or "sliding_window"`, req)
 		return
 	}
-	metrics.ObserveCheck(string(req.Algorithm), allowed, time.Since(start))
+	elapsed := time.Since(start)
 
 	status := http.StatusOK
-	if !allowed {
+	if err != nil {
+		// Redis couldn't decide; the fail mode does instead. Report it on
+		// the response so a caller can tell a real decision from a fallback.
+		metrics.ObserveBackendError(string(req.Algorithm), string(s.failMode))
+		w.Header().Set("X-RateLimit-Fallback", string(s.failMode))
+		s.logger.Warn("limiter backend error; fail mode decided",
+			"client_key", req.ClientKey,
+			"algorithm", req.Algorithm,
+			"fail_mode", s.failMode,
+			"allowed", d.allowed,
+			"duration_ms", ms(elapsed),
+			"error", err.Error(),
+		)
+		if !d.allowed {
+			status = http.StatusServiceUnavailable
+			w.Header().Set("Retry-After", "1")
+		}
+	} else if !d.allowed {
 		status = http.StatusTooManyRequests
+		s.logger.Info("request rejected",
+			"client_key", req.ClientKey,
+			"algorithm", req.Algorithm,
+			"remaining", d.remaining,
+			"reset_at", d.resetAt.UTC().Format(time.RFC3339),
+			"duration_ms", ms(elapsed),
+		)
 	}
+	metrics.ObserveCheck(string(req.Algorithm), d.allowed, elapsed)
 
 	writeJSON(w, status, checkResponse{
-		Allowed:   allowed,
-		Remaining: remaining,
-		ResetAt:   resetAt,
+		Allowed:   d.allowed,
+		Remaining: d.remaining,
+		ResetAt:   d.resetAt,
 	})
 }
 
-// evaluate dispatches to the manager named by algo and runs a single
-// Allow() check, then reads back Remaining/ResetAt for the response.
+// badRequest handles the three 400 paths: metric, log line, response.
+// reason is one of a small fixed set (it's a metric label value).
+func (s *Server) badRequest(w http.ResponseWriter, reason, msg string, req checkRequest) {
+	metrics.ObserveError(reason)
+	s.logger.Info("bad request",
+		"reason", reason,
+		"client_key", req.ClientKey,
+		"algorithm", req.Algorithm,
+	)
+	writeError(w, http.StatusBadRequest, msg)
+}
+
+// decision is what evaluate produces for one /check.
+type decision struct {
+	allowed   bool
+	remaining int
+	resetAt   time.Time
+}
+
+// tryAllower is implemented by the Redis-backed limiters
+// (tokenbucket.RedisBucket, slidingwindow.RedisCounter): Allow with the
+// backend error surfaced. The in-memory limiters can't fail, so they don't
+// implement it and evaluate falls back to plain Allow() for them.
 //
-// Note: Allow() and the Remaining/ResetAt reads below are three separate
-// locked calls into the bucket/counter, not one atomic operation. Since
-// everything is single-node/in-memory right now, a concurrent request for
-// the same key could interleave between them and make "remaining" slightly
-// stale by the time it's serialized. That's fine for now -- it doesn't
-// affect the allow/deny decision itself, which is what actually enforces
-// the limit -- and it goes away later on when the whole check-and-report
-// becomes one atomic Lua script in Redis.
-func (s *Server) evaluate(algo algorithm, clientKey string) (allowed bool, remaining int, resetAt time.Time, err error) {
+// An optional interface rather than a change to Limiter, so the in-memory
+// types, the race tests and cmd/racecheck all stay exactly as they were.
+type tryAllower interface {
+	TryAllow() (bool, error)
+}
+
+// evaluate dispatches to the manager named by algo, runs a single allow
+// check, then reads back Remaining/ResetAt for the response.
+//
+// Returns errUnknownAlgorithm for a bad algo. Any other non-nil error
+// means the backend couldn't decide; the returned decision is then the
+// fail mode's answer (remaining 0, reset_at now), and Remaining/ResetAt
+// are skipped -- with Redis down each of them would just wait out its own
+// timeout and return a meaningless value.
+//
+// Note: the allow call and the Remaining/ResetAt reads are separate Redis
+// round trips, not one atomic operation, so "remaining" can be slightly
+// stale under concurrency. The allow/deny decision itself -- the part that
+// enforces the limit -- is atomic (Lua).
+func (s *Server) evaluate(algo algorithm, clientKey string) (decision, error) {
+	var lim interface {
+		Allow() bool
+		ResetAt() time.Time
+	}
+	var remaining func() int
+
 	switch algo {
 	case algoTokenBucket:
 		b := s.tokenBuckets.Get(clientKey)
-		allowed = b.Allow()
-		remaining = int(math.Floor(b.Remaining()))
-		resetAt = b.ResetAt()
+		lim = b
+		remaining = func() int { return int(math.Floor(b.Remaining())) }
 	case algoSlidingWindow:
 		c := s.slidingWindows.Get(clientKey)
-		allowed = c.Allow()
-		remaining = c.Remaining()
-		resetAt = c.ResetAt()
+		lim = c
+		remaining = c.Remaining
 	default:
-		err = errUnknownAlgorithm
+		return decision{}, errUnknownAlgorithm
 	}
-	return allowed, remaining, resetAt, err
+
+	allowed, err := tryAllow(lim)
+	if err != nil {
+		return decision{allowed: s.failMode == FailOpen, resetAt: time.Now()}, err
+	}
+	return decision{allowed: allowed, remaining: remaining(), resetAt: lim.ResetAt()}, nil
+}
+
+func tryAllow(lim interface{ Allow() bool }) (bool, error) {
+	if t, ok := lim.(tryAllower); ok {
+		return t.TryAllow()
+	}
+	return lim.Allow(), nil
+}
+
+func ms(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

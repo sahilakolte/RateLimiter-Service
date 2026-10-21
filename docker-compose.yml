@@ -20,11 +20,17 @@
 # write that tag twice and fail with 'image ... already exists'. Without a
 # tag each gets its own name (ratelimiter-app1 / ratelimiter-app2); the
 # second build is served from the build cache, so it costs nothing.
+x-app-env: &app-env
+  REDIS_ADDR: redis:6379
+  CONFIG_FILE: /etc/ratelimiter/clients.json
+  # what /check answers when Redis is down. Override per run:
+  #   FAIL_MODE=closed docker compose up -d
+  FAIL_MODE: ${FAIL_MODE:-open}
+  # Set LOG_LEVEL=warn during load tests to skip the per-429 log lines.
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+
 x-app: &app
   build: .
-  environment:
-    REDIS_ADDR: redis:6379
-    CONFIG_FILE: /etc/ratelimiter/clients.json
   volumes:
     - ./clients.example.json:/etc/ratelimiter/clients.json:ro
   depends_on:
@@ -50,12 +56,18 @@ services:
   app1:
     <<: *app
     container_name: ratelimiter-app1
+    environment:
+      <<: *app-env
+      INSTANCE_NAME: app1
     ports:
       - "8081:8080"
 
   app2:
     <<: *app
     container_name: ratelimiter-app2
+    environment:
+      <<: *app-env
+      INSTANCE_NAME: app2
     ports:
       - "8082:8080"
 
